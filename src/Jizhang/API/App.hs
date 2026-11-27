@@ -3,6 +3,7 @@
 {-# LANGUAGE GeneralizedNewtypeDeriving #-}
 {-# LANGUAGE MultiParamTypeClasses #-}
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeFamilies #-}
 
 -- | Handler runtime and database boundaries. Ordinary ledger actions may log SQL;
@@ -37,7 +38,7 @@ import Jizhang.API.Types.Money (CurrencyCode)
 import Jizhang.Config (EnvironmentAuthentication)
 import Jizhang.Currency (CurrencyCatalog)
 import Jizhang.Database.Auth (AuthTransactionConflict (..))
-import Jizhang.Database.Connection (ConnectionManager, DatabaseUnavailable (..), withConnection)
+import Jizhang.Database.Connection (ConnectionManager, DatabaseUnavailable, withConnection)
 import Jizhang.ExchangeRate (ExchangeRateError, ReferenceRate)
 import Jizhang.OIDC (AuthRuntime)
 import Jizhang.ReceiptAI.Contract (ReceiptAIContract)
@@ -96,8 +97,11 @@ runDBSensitive = runDBUnloggedWith "Authentication persistence failed" "Account 
 
 -- | Commit secret-bearing changes serializably; conflicts become 409 without retry.
 runDBSensitiveTransaction :: Pg a -> MyHandler a
-runDBSensitiveTransaction = runDBUnloggedWith "Authentication persistence failed" "Account changed; retry the operation"
-  (withTransactionMode (TransactionMode Serializable ReadWrite))
+runDBSensitiveTransaction =
+  runDBUnloggedWith
+    "Authentication persistence failed"
+    "Account changed; retry the operation"
+    (withTransactionMode (TransactionMode Serializable ReadWrite))
 
 runDBPrivate :: Pg a -> MyHandler a
 runDBPrivate = runDBUnloggedWith "Private data persistence failed" "Data changed; reload and try again" (\_ -> id)
@@ -128,12 +132,16 @@ runDBWith :: (Connection -> IO a -> IO a) -> Pg a -> MyHandler a
 runDBWith scope action = do
   connections <- asks appConn
   env <- getLoggerEnv
-  runBeam <- if leMaxLogLevel env < LogTrace
-    then pure runBeamPostgres
-    else do
-      logger <- getLoggerIO
-      pure $ \conn query -> runBeamPostgresDebug
-        (\sql -> getCurrentTime >>= \now -> logger now LogTrace (T.pack sql) emptyObject) conn query
+  runBeam <-
+    if leMaxLogLevel env < LogTrace
+      then pure runBeamPostgres
+      else do
+        logger <- getLoggerIO
+        pure $ \conn query ->
+          runBeamPostgresDebug
+            (\sql -> getCurrentTime >>= \now -> logger now LogTrace (T.pack sql) emptyObject)
+            conn
+            query
   result <- databaseAction $ try $ withConnection connections $ \conn ->
     scope conn $ runBeam conn action
   case result of
@@ -146,12 +154,13 @@ databaseAction action = do
   result <- liftIO $ try action
   case result of
     Right value -> pure value
-    Left DatabaseUnavailable -> do
+    Left (_ :: DatabaseUnavailable) -> do
       logAttention_ "Database unavailable"
-      throwError $ err503
-        { errBody = "Database unavailable; operation was not retried",
-          errHeaders = [("Cache-Control", "no-store")]
-        }
+      throwError $
+        err503
+          { errBody = "Database unavailable; operation was not retried",
+            errHeaders = [("Cache-Control", "no-store")]
+          }
 
 constraintError :: SqlError -> Maybe ServerError
 constraintError sqlError = case sqlState sqlError of

@@ -24,7 +24,7 @@ import Database.PostgreSQL.Simple (Connection, Only (..), SqlError (..), execute
 import GHC.Clock (getMonotonicTimeNSec)
 import GHC.Conc (BlockReason (BlockedOnMVar), ThreadStatus (ThreadBlocked), threadStatus)
 import Jizhang.API.App (AppEnv (..))
-import Jizhang.Database.Connection (DatabaseUnavailable (..), closeConnectionManager, newConnectionManager, withConnection)
+import Jizhang.Database.Connection (DatabaseUnavailable, closeConnectionManager, databaseUnavailableDiagnostic, newConnectionManager, withConnection)
 import Log (mkLogger, showLogMessage, shutdownLogger, waitForLogger)
 import Log.Backend.StandardOutput (withStdOutLogger)
 import qualified Network.HTTP.Client as HTTP
@@ -179,7 +179,7 @@ databaseRecoveryTests =
             terminateBackend control originalPid
             failed <- try $ withConnection environment.appConn backendPid
             case failed :: Either DatabaseUnavailable Int of
-              Left DatabaseUnavailable -> pure ()
+              Left _ -> pure ()
               Right _ -> assertFailure "Dead checkout unexpectedly succeeded"
             firstEntered <- newEmptyMVar
             firstRelease <- newEmptyMVar
@@ -222,27 +222,46 @@ databaseRecoveryTests =
             waitUntil $ null <$> activeBackend control pid
             result <- try $ withConnection environment.appConn backendPid
             case result :: Either DatabaseUnavailable Int of
-              Left DatabaseUnavailable -> pure ()
+              Left _ -> pure ()
               Right _ -> assertFailure "Closed manager reconnected"
             closeConnectionManager environment.appConn
             assertEqual "closed backend stays absent" [] =<< activeBackend control pid,
-      testCase "failed eager establishment exposes neither DSN values nor libpq diagnostics" $ bounded $ do
+      testCase "startup diagnostics preserve the driver error without exposing it through the exception" $ bounded $ do
         let connectionString = "host=/jizhang-recovery-missing-socket-canary dbname=jizhang_test user=recovery-user-canary password=recovery-password-canary application_name=recovery-application-canary"
         outcome <- try $ bracket (newConnectionManager connectionString) closeConnectionManager (const $ pure ())
         case outcome :: Either DatabaseUnavailable () of
           Right () -> assertFailure "Missing synthetic Unix socket unexpectedly connected"
           Left failure -> do
-            let diagnostic = T.pack (displayException failure)
-            assertSanitizedDiagnostic diagnostic
-            forM_ ["jizhang-recovery-missing-socket-canary", "recovery-user-canary", "recovery-password-canary", "recovery-application-canary"] $ \secret ->
-              assertBool "Connection establishment error disclosed a DSN value" (not $ secret `T.isInfixOf` diagnostic),
+            let generic = T.pack (displayException failure)
+                diagnostic = T.pack (databaseUnavailableDiagnostic connectionString failure)
+                socketCanary = "jizhang-recovery-missing-socket-canary"
+            assertSanitizedDiagnostic generic
+            assertBool "startup diagnostic preserves libpq's socket error after cleanup" (socketCanary `T.isInfixOf` diagnostic)
+            assertBool "displaying the exception hides the socket path" (not $ socketCanary `T.isInfixOf` generic)
+            assertBool "driver text is escaped onto one log line" (not $ T.any (`elem` ['\r', '\n']) diagnostic)
+            forM_ ["recovery-user-canary", "recovery-password-canary", "recovery-application-canary"] $ \secret ->
+              forM_ [generic, diagnostic] $ \output ->
+                assertBool "diagnostic contains a DSN value unrelated to the driver error" (not $ secret `T.isInfixOf` output),
+      testCase "startup diagnostics do not echo a malformed connection string" $ bounded $ do
+        let connectionString = "malformed-secret-canary"
+        outcome <- try $ bracket (newConnectionManager connectionString) closeConnectionManager (const $ pure ())
+        case outcome of
+          Right () -> assertFailure "Malformed connection string unexpectedly worked"
+          Left failure -> do
+            let diagnostic = T.pack (databaseUnavailableDiagnostic connectionString failure)
+            assertBool "startup diagnostic explains why driver text was omitted" ("detail omitted" `T.isInfixOf` diagnostic)
+            assertBool "startup diagnostic does not echo the malformed string" (not $ "malformed-secret-canary" `T.isInfixOf` diagnostic),
       testCase "stalled establishment is capped and closes the accepted socket" $
         bounded $
           withStalledEstablishment $ \started _ finished peer -> do
             outcome <- timeout 7000000 (takeMVar finished)
             case outcome of
               Nothing -> assertFailure "Establishment exceeded the five-second cap and scheduling allowance"
-              Just result -> assertUnavailableOutcome result
+              Just (Left failure)
+                | Just unavailable <- fromException failure ->
+                    assertBool "startup diagnostic distinguishes timeout from a rejected connection" $
+                      "timed out after 5s" `T.isInfixOf` T.pack (databaseUnavailableDiagnostic "" unavailable)
+              Just _ -> assertFailure "Expected a database establishment timeout"
             elapsed <- subtract started <$> getMonotonicTimeNSec
             assertBool "incomplete PostgreSQL handshake remained pending until the establishment cap" (elapsed >= 4000000000)
             assertBool "establishment respects its cap with scheduling allowance" (elapsed < 7000000000)
@@ -354,7 +373,7 @@ assertProbeCount connection expected = do
 assertUnavailableOutcome :: Either SomeException a -> Assertion
 assertUnavailableOutcome outcome = case outcome of
   Left failure -> case fromException failure of
-    Just DatabaseUnavailable -> assertSanitizedDiagnostic (T.pack $ displayException failure)
+    Just unavailable -> assertSanitizedDiagnostic (T.pack $ displayException (unavailable :: DatabaseUnavailable))
     Nothing -> assertFailure "Connection loss did not become DatabaseUnavailable"
   Right _ -> assertFailure "Interrupted callback unexpectedly returned normally"
 

@@ -3,7 +3,7 @@
 -- | Backend process setup: packaged data, environment policy, owned database connection and Warp.
 module Main where
 
-import Control.Exception (bracket)
+import Control.Exception (bracket, catch)
 import Control.Monad (when)
 import Control.Monad.IO.Class
 import Data.ByteString.Char8 (pack)
@@ -19,7 +19,7 @@ import Jizhang.API.App (AppEnv (..))
 import Jizhang.Config (parseAdminBootstrap, parseEnvironmentAuthentication, parseJWTSettings, parseRequestProtectionConfig, parseReceiptAIConfig)
 import Jizhang.Currency (loadCurrencyCatalog)
 import qualified Jizhang.Database.Auth as AuthDB
-import Jizhang.Database.Connection (closeConnectionManager, newConnectionManager, withConnection)
+import Jizhang.Database.Connection (closeConnectionManager, databaseUnavailableDiagnostic, newConnectionManager, withConnection)
 import Jizhang.Database.Init (createTables)
 import Jizhang.ExchangeRate (fetchReferenceRate)
 import Jizhang.OIDC (AuthRuntime (authClock), newAuthRuntime)
@@ -33,6 +33,7 @@ import Network.HTTP.Client.TLS (tlsManagerSettings)
 import Network.Wai.Handler.Warp (defaultSettings, runSettings, setGracefulShutdownTimeout, setHost, setInstallShutdownHandler, setOnException, setPort, setTimeout)
 import Servant.Auth.Server (defaultJWTSettings, generateKey)
 import System.Environment (lookupEnv)
+import System.Exit (die)
 import System.Posix.Signals (Handler (Catch), installHandler, sigINT, sigTERM)
 
 -- | Fail startup on invalid configuration or schema setup; close the connection on shutdown.
@@ -62,6 +63,8 @@ main =
     signingKey <- fmap T.pack <$> lookupEnv "JWT_SECRET_KEY"
     jwtCfg <- maybe (defaultJWTSettings <$> generateKey) (either (fail . T.unpack) pure . parseJWTSettings) signingKey
     connStr <- maybe "host=localhost dbname=jizhang" pack <$> liftIO (lookupEnv "DATABASE_URL")
+    let startupDatabase phase action = action `catch` \failure ->
+          die ("jizhang: " <> phase <> ": " <> databaseUnavailableDiagnostic connStr failure)
     -- Direct launches retain Warp's all-interface default; the local launcher sets loopback.
     bindHost <- maybe "*" id <$> lookupEnv "BIND_HOST"
     mAdminUsername <- liftIO $ lookupEnv "ADMIN_USERNAME"
@@ -100,8 +103,8 @@ main =
           ]
     protectionCfg <- either (fail . T.unpack) pure $ parseRequestProtectionConfig protectionValues
     protection <- newRequestProtection protectionCfg getMonotonicTimeNSec
-    bracket (newConnectionManager connStr) closeConnectionManager $ \connections -> do
-      withConnection connections $ \conn -> do
+    bracket (startupDatabase "database startup" $ newConnectionManager connStr) closeConnectionManager $ \connections -> do
+      startupDatabase "database initialization" $ withConnection connections $ \conn -> do
         createTables conn
         authNow <- authClock authRuntime
         -- Startup cleanup is transactional and is not repeated during connection recovery.
@@ -134,5 +137,5 @@ main =
                   setOnException (\_ _ -> runLogT "warp" logger LogInfo $ logAttention_ "HTTP request failed") $
                     setHost (fromString bindHost) $
                       setPort 8080 defaultSettings
-      app' <- runLogT "jizhang" logger LogInfo $ app appEnv
+      app' <- startupDatabase "authentication startup" $ runLogT "jizhang" logger LogInfo $ app appEnv
       runSettings settings app'

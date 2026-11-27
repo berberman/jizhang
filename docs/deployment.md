@@ -287,6 +287,12 @@ is no background retry loop. Startup database failure exits for the supervisor
 to restart. Schema initialization, authentication reconciliation and admin
 bootstrap run only at process startup, never during reconnection.
 
+Startup database errors on backend stderr distinguish a failed connection attempt,
+a timeout, and session setup failure. They include PostgreSQL's diagnostic when
+available. Treat startup logs as private: diagnostics can contain database
+identities, internal addresses, certificate paths, or text supplied by the server.
+HTTP responses and request logs do not include the driver message.
+
 Once PostgreSQL or the CNPG read-write Service is available again, later requests
 can recover without restarting the backend. `/currencies` liveness stays
 database-independent during the outage. This does not guarantee uninterrupted
