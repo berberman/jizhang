@@ -6,10 +6,10 @@ module Jizhang.Auth.Session
   ( SessionAuthentication (..),
     prepareUserSession,
     requireActiveUserSession,
+    projectActiveUserSession,
   )
 where
 
-import Control.Monad (unless)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Reader (asks)
 import Data.Text.Encoding (encodeUtf8)
@@ -21,6 +21,7 @@ import qualified Data.UUID.V4 as UUID
 import Jizhang.API.App
 import Jizhang.API.Types (AuthUser (..), LoginResponse (..))
 import Jizhang.API.User.Projection (schemaUserToApiUser)
+import Jizhang.Auth.Context (activeSession)
 import Jizhang.Auth.Security (encryptSecret)
 import qualified Jizhang.Database as D
 import qualified Jizhang.Database.Auth as A
@@ -73,20 +74,17 @@ prepareUserSession user authentication = do
   pure (session, LoginResponse token (schemaUserToApiUser user))
 
 -- | Check revocation, expiry and enablement at action execution, not server assembly.
--- Sensitive actions also use Context's account-invalidation and snapshot checks.
 requireActiveUserSession :: AuthUser -> MyHandler ()
-requireActiveUserSession claims = do
+requireActiveUserSession claims = projectActiveUserSession claims (\_ _ -> ())
+
+projectActiveUserSession :: AuthUser -> (S.User -> S.UserSession -> a) -> MyHandler a
+projectActiveUserSession claims project = do
   runtime <- asks appAuthRuntime
   now <- liftIO $ authClock runtime
-  -- A valid JWT alone is insufficient: the live row makes logout and account disable effective.
   active <- runDBSensitive $ do
     session <- A.getUserSession (authSessionId claims)
     user <- D.getUserById (authUserId claims)
-    pure $ case (session, user) of
-      (Just row, Just account) ->
-        S._sessionUser row == S.UserId (authUserId claims)
-          && S._sessionRevokedAt row == Nothing
-          && S._sessionExpiresAt row > now
-          && S._enabled account
-      _ -> False
-  unless active $ throwError err401
+    pure $ case (user, session) of
+      (Just account, Just row) | S._enabled account && activeSession now account row -> Just (project account row)
+      _ -> Nothing
+  maybe (throwError err401) pure active

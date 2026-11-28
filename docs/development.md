@@ -189,8 +189,9 @@ deployment. Use only synthetic accounts and records:
 1. In a fresh browser session, create Alice and Bob accounts and a shared group.
 2. Create a 90-unit expense paid by Alice, with split weights Alice 1 / Bob 2.
    The balances should be +60 for Alice and −60 for Bob.
-3. Reload a protected hash route. Sign-in must be required, then return to the
-   intended route after authentication.
+3. Reload a protected hash route. On the same HTTPS origin, the account and
+   route should be restored without sign-in; after sign-out, reloading must not
+   restore the session. With the HTTP launcher, sign-in is still required.
 4. Cross-check the saved values in the admin console.
 5. In both interfaces, upload a synthetic receipt image. Selection must not call
    the provider; **Read receipt** is the explicit billable action. Correct a field,

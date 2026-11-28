@@ -31,6 +31,7 @@ library
   hs-source-dirs:  src
   autogen-modules: Paths_jizhang
   other-modules:
+    Jizhang.API.BrowserSession
     Jizhang.API.Group.Projection
     Jizhang.API.Internal.Error
     Jizhang.API.Internal.Resource

@@ -132,8 +132,15 @@ include the reverse proxy: use the [ingress routing table](#kubernetes-traefik-a
 Both host publications stay on loopback by default; the proxy must be able to
 reach the selected backend and web services.
 
+In this layout Flutter web restores its session after a page reload. Forward
+`/auth/session` to the backend and preserve `Cookie`, `Set-Cookie`,
+`Sec-Fetch-Site`, and `X-Jizhang-CSRF`. Honor `Cache-Control: no-store`; never
+cache protected account or ledger responses. No additional setting is needed.
+
 Separate origins remain supported. Set the web `API_BASE_URL` explicitly to the
 public API URL and the backend `CLIENT_ORIGINS` to the exact frontend origin.
+Split-origin Flutter uses in-memory bearer authentication and requires sign-in
+after a page reload.
 See [topology overrides](configuration.md#addresses-and-topology). There is no
 wildcard or credentialed bearer CORS, and no admin CORS; admin stays on the API
 origin. Public exposure, ingress policy and TLS remain operator responsibilities.

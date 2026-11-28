@@ -32,7 +32,18 @@ Future<void> main() async {
   late SessionController session;
   final api = ApiClient(baseUri: baseUri, httpClient: client, accessToken: () => session.accessToken);
   final repository = JizhangRepository(api);
-  session = SessionController(repository, authBrowser: createAuthBrowser());
+  session = SessionController(repository, authBrowser: createAuthBrowser(),
+    useBrowserSessions: supportsBrowserSessions(isWeb: kIsWeb, apiBase: baseUri, documentUri: Uri.base));
+  final route = Uri.tryParse(Uri.base.fragment);
+  if (session.useBrowserSessions && route?.path != '/auth/oidc/callback') {
+    await session.restoreBrowserSession();
+    if (session.status == SessionStatus.error) {
+      client.close();
+      session.dispose();
+      _showConfigurationError(session.message!);
+      return;
+    }
+  }
   runApp(JizhangApp(repository: repository, session: session));
 }
 

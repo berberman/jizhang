@@ -8,13 +8,19 @@ import 'models.dart';
 enum SessionStatus { unauthenticated, loading, authenticated, error }
 
 class SessionController extends ChangeNotifier {
-  SessionController(this.repository, {AuthBrowser? authBrowser})
+  SessionController(this.repository, {AuthBrowser? authBrowser, this.useBrowserSessions = false})
       : authBrowser = authBrowser ?? createAuthBrowser() {
     repository.api.onUnauthorized = expire;
+    repository.api.csrfToken = () => csrfToken;
+    repository.api.authenticationGeneration = () => generation;
   }
 
   final JizhangRepository repository;
   final AuthBrowser authBrowser;
+  final bool useBrowserSessions;
+  String? csrfToken;
+  int? _browserLogoutGeneration;
+  Future<BrowserSession?>? _cookieExchange;
   SessionStatus status = SessionStatus.unauthenticated;
   String? accessToken;
   User? user;
@@ -26,7 +32,7 @@ class SessionController extends ChangeNotifier {
   int _request = 0;
   bool _disposed = false;
 
-  bool get isAuthenticated => accessToken != null && user != null;
+  bool get isAuthenticated => (accessToken != null || csrfToken != null) && user != null;
 
   bool _current(int request) => !_disposed && request == _request;
 
@@ -44,6 +50,7 @@ class SessionController extends ChangeNotifier {
     generation++;
     final request = ++_request;
     accessToken = null;
+    csrfToken = null;
     user = null;
     profile = null;
     message = null;
@@ -61,7 +68,7 @@ class SessionController extends ChangeNotifier {
       registeredUsername = registered.username;
       final result = await repository.login(registered.username, password);
       if (!_current(request)) return;
-      _accept(result);
+      await _accept(result, request: request);
     } catch (error) {
       if (!_current(request)) return;
       status = SessionStatus.error;
@@ -75,7 +82,7 @@ class SessionController extends ChangeNotifier {
     try {
       final result = await repository.login(username, password);
       if (!_current(request)) return;
-      _accept(result);
+      await _accept(result, request: request);
     } catch (error) {
       if (!_current(request)) return;
       status = SessionStatus.error;
@@ -86,9 +93,8 @@ class SessionController extends ChangeNotifier {
 
   int beginExternalAuthentication() => _beginAuthentication();
 
-  void acceptExternalSession(LoginSession result, {required int request}) {
-    if (_current(request)) _accept(result);
-  }
+  Future<bool> acceptExternalSession(LoginSession result, {required int request}) =>
+      _accept(result, request: request);
 
   void failExternalAuthentication(String message, {required int request}) {
     if (!_current(request)) return;
@@ -99,18 +105,110 @@ class SessionController extends ChangeNotifier {
 
   void clearAfterCredentialChange() => _clear('Your sign-in methods changed. Sign in again.');
 
-  void _accept(LoginSession result) {
-    accessToken = result.accessToken;
-    user = result.loginUser;
+  Future<BrowserSession?> _establishBrowserSession(LoginSession result, int request) {
+    final previous = _cookieExchange;
+    return _cookieExchange = () async {
+      if (previous != null) {
+        try { await previous; } catch (_) { /* A failed exchange must not block the next login. */ }
+      }
+      if (!_current(request)) return null;
+      return repository.establishBrowserSession(result.accessToken);
+    }();
+  }
+
+  Future<bool> _accept(LoginSession result, {required int request}) async {
+    if (!_current(request)) return false;
+    if (useBrowserSessions) {
+      final browserSession = await _establishBrowserSession(result, request);
+      if (!_current(request) || browserSession == null) return false;
+      csrfToken = browserSession.csrfToken;
+      user = browserSession.loginUser;
+      accessToken = null;
+    } else {
+      accessToken = result.accessToken;
+      user = result.loginUser;
+    }
     profile = null;
     registeredUsername = null;
     status = SessionStatus.authenticated;
     message = null;
     notifyListeners();
+    return true;
+  }
+
+  Future<void> restoreBrowserSession({Duration timeout = const Duration(seconds: 5)}) async {
+    if (!useBrowserSessions || _disposed) return;
+    final request = _beginAuthentication();
+    try {
+      final result = await repository.restoreBrowserSession().timeout(timeout);
+      if (!_current(request)) return;
+      csrfToken = result.csrfToken;
+      user = result.loginUser;
+      status = SessionStatus.authenticated;
+      notifyListeners();
+    } catch (error) {
+      if (!_current(request)) return;
+      if (error is ApiException && error.statusCode == 401) {
+        _clear(null);
+        return;
+      }
+      status = SessionStatus.error;
+      message = 'Could not restore your session. Check your connection and reload this page to retry.';
+      notifyListeners();
+    }
+  }
+
+  Future<void> _logoutBrowser({required bool provider}) async {
+    if (_browserLogoutGeneration == generation) return;
+    if (!isAuthenticated) { _clear(null); return; }
+    final logoutGeneration = generation;
+    _browserLogoutGeneration = logoutGeneration;
+    final request = ++_request;
+    message = null;
+    notifyListeners();
+    ProviderLogout? result;
+    Object? failure;
+    try {
+      try {
+        if (provider) {
+          result = await repository.logoutProvider(notifyUnauthorized: false);
+        } else {
+          await repository.logout(notifyUnauthorized: false);
+        }
+      } catch (error) {
+        if (!_current(request)) return;
+        failure = error;
+        var revoked = false;
+        try {
+          await repository.checkSession();
+        } catch (checkError) {
+          revoked = checkError is ApiException && checkError.statusCode == 401;
+        }
+        if (!_current(request)) return;
+        if (!revoked) {
+          message = 'Sign-out could not be confirmed. You may still be signed in. Try signing out again.';
+          notifyListeners();
+          return;
+        }
+      }
+      if (!_current(request)) return;
+      _clear(failure == null ? null : 'Signed out on this device. ${_message(failure)}');
+      if (result != null) {
+        try {
+          authBrowser.navigate(result.logoutUrl);
+        } catch (_) {
+          message = 'Signed out on this device; provider sign-out could not be opened.';
+          notifyListeners();
+        }
+      }
+    } finally {
+      if (_browserLogoutGeneration == logoutGeneration) _browserLogoutGeneration = null;
+    }
   }
 
   Future<void> logout({bool provider = false}) async {
     if (_disposed) return;
+    if (useBrowserSessions) return _logoutBrowser(provider: provider);
     // ApiClient captures the old bearer before its first await. Retire local
     // state immediately, without waiting for a potentially unavailable server.
     final pending = isAuthenticated
@@ -147,6 +245,7 @@ class SessionController extends ChangeNotifier {
     _request++;
     generation++;
     accessToken = null;
+    csrfToken = null;
     groupListQuery = const PageQuery();
     user = null;
     profile = null;
@@ -225,6 +324,8 @@ class SessionController extends ChangeNotifier {
     _disposed = true;
     _request++;
     repository.api.onUnauthorized = null;
+    repository.api.csrfToken = null;
+    repository.api.authenticationGeneration = null;
     super.dispose();
   }
 }

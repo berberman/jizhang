@@ -18,11 +18,11 @@ verification status. Group owners can discover public user identities to add
 members. Administrators and anyone with database or backup access can access
 stored information. Jizhang does not provide end-to-end encryption.
 
-The Flutter client keeps bearer credentials and working drafts in memory. A
-reload requires sign-in. External sign-in temporarily stores redirect-verification
-state in the originating tab's `sessionStorage`. The admin console uses
-same-origin authentication and anti-forgery cookies. See
-[Authentication](authentication.md) for session and sign-out behavior.
+Same-origin HTTPS Flutter web uses a dedicated HttpOnly session cookie. The
+anti-forgery proof, bearer credentials used by other clients, and working drafts
+are kept in memory. External sign-in temporarily stores redirect-verification
+state in the originating tab’s `sessionStorage`. The admin console uses separate
+authentication and anti-forgery cookies. See [Authentication](authentication.md).
 
 Receipt image/evidence drafts stay in browser memory, not local/session storage.
 They are persisted only with a successful receipt save. Source retrieval requires

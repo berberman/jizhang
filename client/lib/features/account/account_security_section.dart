@@ -284,7 +284,13 @@ class _AccountSecuritySectionState extends State<AccountSecuritySection> {
     if (provider && !await confirmAction(context, 'Sign out of provider too?',
       'Your application session is revoked immediately. Whether other applications are signed out depends on the provider’s configured logout flow.', action: 'Sign out')) return;
     if (!_current(generation)) return;
-    await widget.session.logout(provider: provider);
+    _setPending(true);
+    try {
+      await widget.session.logout(provider: provider);
+      if (_current(generation)) setState(() => _error = widget.session.message);
+    } finally {
+      if (mounted) _setPending(false);
+    }
   }
 
   @override

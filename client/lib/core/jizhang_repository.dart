@@ -56,6 +56,19 @@ class JizhangRepository {
     LoginSession.fromJson,
   );
 
+  Future<BrowserSession> establishBrowserSession(String bearerToken) => _read(
+    api.request('POST', ['auth', 'session'], bearerToken: bearerToken, csrfHeader: 'establish'),
+    BrowserSession.fromJson,
+  );
+
+  Future<BrowserSession> restoreBrowserSession() => _read(
+    api.request('GET', ['auth', 'session'], csrfHeader: 'restore'), BrowserSession.fromJson,
+  );
+
+  Future<void> checkSession() async {
+    await api.request('GET', ['users', 'me'], notifyUnauthorized: false);
+  }
+
   Future<AuthOptions> getAuthOptions() => _read(
     api.request('GET', ['auth', 'options']), AuthOptions.fromJson);
 
@@ -130,12 +143,12 @@ class JizhangRepository {
     api.request('PUT', ['users', 'me'], jsonBody: {'username': username, 'displayName': displayName}), UserProfile.fromJson);
   Future<void> deleteAccount() async { await api.request('DELETE', ['users', 'me']); }
 
-  Future<void> logout() async {
-    await api.request('POST', ['users', 'me', 'logout']);
+  Future<void> logout({bool notifyUnauthorized = true}) async {
+    await api.request('POST', ['users', 'me', 'logout'], notifyUnauthorized: notifyUnauthorized);
   }
 
-  Future<ProviderLogout> logoutProvider() => _read(
-    api.request('POST', ['users', 'me', 'oidc', 'logout']),
+  Future<ProviderLogout> logoutProvider({bool notifyUnauthorized = true}) => _read(
+    api.request('POST', ['users', 'me', 'oidc', 'logout'], notifyUnauthorized: notifyUnauthorized),
     (value) {
       final result = ProviderLogout.fromJson(value);
       final prefix = api.baseUri.pathSegments.toList();

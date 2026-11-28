@@ -29,6 +29,10 @@ Uri parseApiBase(String value, Uri browserUri) {
   }
 }
 
+bool supportsBrowserSessions({required bool isWeb, required Uri apiBase, required Uri documentUri}) =>
+    isWeb && documentUri.scheme == 'https' && apiBase.scheme == 'https' &&
+    apiBase.origin == documentUri.origin;
+
 class ApiException implements Exception {
   const ApiException({required this.statusCode, required this.message});
   final int? statusCode;
@@ -45,6 +49,8 @@ class ApiClient {
   final http.Client httpClient;
   final String? Function() accessToken;
   void Function()? onUnauthorized;
+  String? Function()? csrfToken;
+  int Function()? authenticationGeneration;
 
   Future<Object?> request(
     String method,
@@ -52,6 +58,9 @@ class ApiClient {
     Map<String, String>? query,
     Object? jsonBody,
     String? csvBody,
+    String? bearerToken,
+    String? csrfHeader,
+    bool notifyUnauthorized = true,
   }) async {
     if (jsonBody != null && csvBody != null) {
       throw ArgumentError('A request cannot contain both JSON and CSV');
@@ -71,10 +80,13 @@ class ApiClient {
       // A redirect must never forward this client's bearer token to another API.
       ..followRedirects = false
       ..headers['Accept'] = 'application/json';
-    final token = accessToken();
-    if (!isAuth && token != null) {
-      request.headers['Authorization'] = 'Bearer $token';
-    }
+    final token = bearerToken ?? (isAuth ? null : accessToken());
+    final applicationRoute = pathSegments.isNotEmpty &&
+        (pathSegments.first == 'users' || pathSegments.first == 'groups');
+    final csrf = csrfHeader ?? (applicationRoute ? csrfToken?.call() : null);
+    final generation = authenticationGeneration?.call();
+    if (token != null) request.headers['Authorization'] = 'Bearer $token';
+    if (csrf != null) request.headers['X-Jizhang-CSRF'] = csrf;
     if (csvBody != null) {
       request.headers['Content-Type'] = 'text/csv; charset=utf-8';
       request.bodyBytes = utf8.encode(csvBody);
@@ -95,7 +107,9 @@ class ApiClient {
       );
     }
     if (response.statusCode < 200 || response.statusCode >= 300) {
-      if (response.statusCode == 401 && !isAuth && accessToken() == token) {
+      if (response.statusCode == 401 && !isAuth && notifyUnauthorized && (token != null || csrf != null) &&
+          authenticationGeneration?.call() == generation &&
+          accessToken() == token && (!applicationRoute || csrfToken?.call() == csrf)) {
         onUnauthorized?.call();
       }
       final text = utf8.decode(response.bodyBytes, allowMalformed: true);

@@ -167,7 +167,7 @@ class AuthFlowController extends ChangeNotifier {
       final generation = session.generation;
       final response = await repository.exchangeOidc(flowId: proof['flowId']!, code: code, browserVerifier: proof['browserVerifier']!);
       if (!_current(epoch, generation)) return null;
-      if (response is OidcAuthenticated) return _accept(response.session);
+      if (response is OidcAuthenticated) return await _accept(response.session);
       _result = response;
     } catch (failure) {
       if (!_disposed && epoch == _epoch) _fail(_describe(failure));
@@ -183,11 +183,11 @@ class AuthFlowController extends ChangeNotifier {
     if (value is OidcLinkConfirmationRequired) return value.continuationToken;
     return null;
   }
-  String? _accept(LoginSession value) {
-    _ownSessionChange = true;
-    try { session.acceptExternalSession(value, request: _request!); _generation = session.generation; }
-    finally { _ownSessionChange = false; }
-    if (session.accessToken != value.accessToken) return null;
+  Future<String?> _accept(LoginSession value) async {
+    final epoch = _epoch;
+    final generation = session.generation;
+    final accepted = await session.acceptExternalSession(value, request: _request!);
+    if (!_current(epoch, generation) || !accepted) return null;
     _result = null;
     return _returnTo;
   }
@@ -200,7 +200,7 @@ class AuthFlowController extends ChangeNotifier {
     try {
       final response = await action(token);
       if (!_current(epoch, generation)) return null;
-      return _accept(response);
+      return await _accept(response);
     } catch (failure) {
       if (_current(epoch, generation)) {
         _fail(_describe(failure));

@@ -3,7 +3,7 @@
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE TypeOperators #-}
 
--- | Compose public, bearer-user and operator routes into the WAI application.
+-- | Compose public, application-user and operator routes into the WAI application.
 -- Middleware here owns admission, CORS and sensitive-route logging/header policy.
 module Jizhang.API where
 
@@ -22,7 +22,9 @@ import Jizhang.API.Admin
 import Jizhang.API.Admin.Authentication (applyEnvironmentAuthentication)
 import Jizhang.API.AdminAuth (AdminAuthAPI, adminAuthServer, adminCookieSettings, bootstrapAdmin)
 import Jizhang.API.AdminUI
+import Jizhang.API.App
 import Jizhang.API.Auth
+import Jizhang.API.BrowserSession (ApplicationUserAuth, BrowserSessionAPI, BrowserSessionAuthentication, BrowserSessionRoutes, UserAuthentication, authenticatedUser, browserAuthHandler, browserSessionAuthHandler, browserSessionServer)
 import Jizhang.API.Common ()
 import Jizhang.API.Group
 import Jizhang.API.OIDC (OIDCAPI, oidcServer)
@@ -30,18 +32,18 @@ import Jizhang.API.Receipt
 import Jizhang.API.Record
 import Jizhang.API.Report
 import Jizhang.API.RequestProtection (enforcePrincipalLimit)
-import Jizhang.API.App
 import Jizhang.API.Types (AuthAdmin (authAdminId), AuthUser (authUserId), CurrencyInfo)
 import Jizhang.API.User
 import Jizhang.Auth.Session (requireActiveUserSession)
 import Jizhang.RequestProtection (Principal (..), requestProtectionMiddleware)
 import Log (LogLevel (LogAttention, LogInfo), LogT, LoggerEnv (leLogger, leMaxLogLevel), MonadLog (getLoggerEnv), getLoggerIO, logExceptions, runLogT)
 import Network.HTTP.Types.Status (status400, statusCode)
-import Network.Wai (mapResponseHeaders, pathInfo, queryString, rawPathInfo, requestMethod, responseLBS, responseStatus)
+import Network.Wai (Request, mapResponseHeaders, pathInfo, queryString, rawPathInfo, requestMethod, responseLBS, responseStatus)
 import qualified Network.Wai.Middleware.Cors as Cors
 import Servant hiding (respond)
 import Servant.Auth.Server
 import Servant.Auth.Swagger ()
+import Servant.Server.Experimental.Auth (AuthHandler)
 import Servant.Swagger
 import Web.Cookie (parseSetCookie, setCookieMaxAge)
 
@@ -63,34 +65,45 @@ type CurrencyAPI = "currencies" :> Get '[JSON] [CurrencyInfo]
 currencyServer :: MyServer CurrencyAPI
 currencyServer = M.elems <$> asks appCurrencies
 
--- | User-account and ledger routes sharing bearer authentication.
+-- | User-account and ledger routes sharing revocable application authentication.
 type JizhangAPI = UserAPI :<|> GroupAPI :<|> RecordAPI :<|> ReportAPI :<|> ReceiptAPI
 
 -- | JWT decoding alone is insufficient: 'protectedServer' checks the stored user session.
-type ProtectedAPI = Auth '[JWT] AuthUser :> JizhangAPI
+type ProtectedAPI = AuthProtect ApplicationUserAuth :> JizhangAPI
 
 -- | Separate operator identity accepted via JWT or same-origin cookie authentication.
 type ProtectedAdminAPI = Auth '[JWT, Cookie] AuthAdmin :> AdminAPI
 
 -- | Full HTTP surface, including unauthenticated discovery, authentication and static UI.
-type API = AuthAPI :<|> OIDCAPI :<|> AdminAuthAPI :<|> AdminUIAPI :<|> ProtectedAPI :<|> ProtectedAdminAPI :<|> SwaggerAPI :<|> CurrencyAPI
+type API = AuthAPI :<|> BrowserSessionAPI :<|> OIDCAPI :<|> AdminAuthAPI :<|> AdminUIAPI :<|> ProtectedAPI :<|> ProtectedAdminAPI :<|> SwaggerAPI :<|> CurrencyAPI
 
 swaggerServer :: MyServer SwaggerAPI
-swaggerServer = pure $ toSwagger (Proxy :: Proxy (AuthAPI :<|> OIDCAPI :<|> AdminAuthAPI :<|> ProtectedAPI :<|> ProtectedAdminAPI :<|> CurrencyAPI))
+swaggerServer = pure $ toSwagger (Proxy :: Proxy SwaggerRoutes)
+
+type SwaggerRoutes =
+  AuthAPI
+    :<|> BrowserSessionRoutes
+    :<|> OIDCAPI
+    :<|> AdminAuthAPI
+    :<|> (Auth '[JWT] AuthUser :> JizhangAPI)
+    :<|> ProtectedAdminAPI
+    :<|> CurrencyAPI
 
 -- | Reject revoked/expired user sessions and enforce the account request budget before handlers.
-protectedServer :: AuthResult AuthUser -> ServerT JizhangAPI MyHandler
-protectedServer (Authenticated authUser) =
-  hoistServer
-    (Proxy :: Proxy JizhangAPI)
-    (\action -> requireActiveUserSession authUser >> enforcePrincipalLimit (UserPrincipal $ authUserId authUser) >> action)
-    (jizhangServer authUser)
-protectedServer _ = throwAll err401
+protectedServer :: UserAuthentication -> ServerT JizhangAPI MyHandler
+protectedServer credentials = case authenticatedUser credentials of
+  Just authUser ->
+    hoistServer
+      (Proxy :: Proxy JizhangAPI)
+      (\action -> requireActiveUserSession authUser >> enforcePrincipalLimit (UserPrincipal $ authUserId authUser) >> action)
+      (jizhangServer authUser)
+  Nothing -> throwAll err401
 
 -- | Enforce the operator request budget after framework authentication succeeds.
 protectedAdminServer :: AuthResult AuthAdmin -> ServerT AdminAPI MyHandler
 protectedAdminServer (Authenticated authAdmin) =
-  hoistServer (Proxy :: Proxy AdminAPI)
+  hoistServer
+    (Proxy :: Proxy AdminAPI)
     (\action -> enforcePrincipalLimit (AdminPrincipal $ authAdminId authAdmin) >> action)
     (adminServer authAdmin)
 protectedAdminServer _ = throwAll err401
@@ -99,10 +112,10 @@ api :: Proxy API
 api = Proxy
 
 server :: ServerT API MyHandler
-server = authServer :<|> oidcServer :<|> adminAuthServer :<|> adminUIServer :<|> protectedServer :<|> protectedAdminServer :<|> swaggerServer :<|> currencyServer
+server = authServer :<|> browserSessionServer :<|> oidcServer :<|> adminAuthServer :<|> adminUIServer :<|> protectedServer :<|> protectedAdminServer :<|> swaggerServer :<|> currencyServer
 
 -- | Framework authentication settings shared by the normal and sensitive dispatch paths.
-type AppContext = '[CookieSettings, JWTSettings]
+type AppContext = '[CookieSettings, JWTSettings, AuthHandler Request UserAuthentication, AuthHandler Request BrowserSessionAuthentication]
 
 -- | Apply configured authentication ownership and optional operator bootstrap, then serve routes.
 -- Authentication-sensitive requests omit query/body logging and receive no-store responses.
@@ -111,9 +124,10 @@ app appEnv = do
   env <- getLoggerEnv
   let jwtCfg = appJWTSettings appEnv
       cookieCfg = adminCookieSettings (appAdminCookieSecure appEnv)
-      ctx = cookieCfg :. jwtCfg :. EmptyContext
+      ctx = cookieCfg :. jwtCfg :. browserAuthHandler jwtCfg :. browserSessionAuthHandler jwtCfg :. EmptyContext
       origins = map encodeUtf8 (appClientOrigins appEnv)
       corsPolicy request = case pathInfo request of
+        ["auth", "session"] -> Nothing
         segment : _
           | segment `elem` ["auth", "users", "groups", "currencies"],
             not (null origins) ->
@@ -141,18 +155,23 @@ app appEnv = do
       sensitiveApplication = serveWithContext api ctx $ hoistServerWithContext api (Proxy :: Proxy AppContext) sensitiveNat server
       dispatch request respond
         | pathInfo request `elem` [["admin-ui"], ["admin-ui", ""]] =
-            application request $ respond . mapResponseHeaders
-              (\headers -> ("Content-Security-Policy", "frame-ancestors 'none'") : ("X-Frame-Options", "DENY") : headers)
+            application request $
+              respond
+                . mapResponseHeaders
+                  (\headers -> ("Content-Security-Policy", "frame-ancestors 'none'") : ("X-Frame-Options", "DENY") : headers)
         | sensitiveRoute (pathInfo request) =
-            if validCallbackQuery request then sensitiveApplication request respond
-            else respond $ responseLBS status400 [] "Invalid OIDC callback"
+            if validCallbackQuery request
+              then sensitiveApplication request respond
+              else respond $ responseLBS status400 [] "Invalid OIDC callback"
         | otherwise = application request respond
       operatorSessionPolicy request respond
         | "admin" : _ <- pathInfo request,
           pathInfo request /= ["admin", "auth", "session", "login"] =
             -- Framework Auth refreshes cookies without preserving the login JWT expiry.
-            dispatch request $ respond . mapResponseHeaders
-              (filter (\(name, value) -> name /= "Set-Cookie" || setCookieMaxAge (parseSetCookie value) == Just 0))
+            dispatch request $
+              respond
+                . mapResponseHeaders
+                  (filter (\(name, value) -> name /= "Set-Cookie" || setCookieMaxAge (parseSetCookie value) == Just 0))
         | otherwise = dispatch request respond
       admittedApplication = Cors.cors corsPolicy $ requestProtectionMiddleware (appRequestProtection appEnv) operatorSessionPolicy
   forM_ (appEnvironmentAuthentication appEnv) $ \configuration -> do
@@ -163,10 +182,14 @@ app appEnv = do
   bootstrapAdmin appEnv
   logger <- getLoggerIO
   pure $
-    ( \request respond ->
-        if sensitiveRoute (pathInfo request)
-          then admittedApplication request
-            $ \response -> do
+    ( \request send -> do
+        let segments = pathInfo request
+            respond
+              | sensitiveRoute segments || privateRoute segments = send . mapResponseHeaders noStore
+              | otherwise = send
+        if sensitiveRoute segments
+          then admittedApplication request $
+            \response -> do
               now <- getCurrentTime
               let code = statusCode $ responseStatus response
                   level = if code >= 500 then LogAttention else LogInfo
@@ -174,21 +197,29 @@ app appEnv = do
               respond $
                 mapResponseHeaders
                   ( \headers ->
-                      ("Cache-Control", "no-store")
-                        : ("Referrer-Policy", "no-referrer")
-                        : filter (\(name, _) -> name /= "Cache-Control" && name /= "Referrer-Policy") headers
+                      ("Referrer-Policy", "no-referrer")
+                        : filter ((/= "Referrer-Policy") . fst) headers
                   )
                   response
           else admittedApplication request $ \response -> do
             now <- getCurrentTime
             let code = statusCode $ responseStatus response
                 level = if code >= 500 then LogAttention else LogInfo
-                message = "HTTP request completed " <> decodeUtf8With lenientDecode (requestMethod request)
-                  <> " " <> decodeUtf8With lenientDecode (rawPathInfo request) <> " " <> T.pack (show code)
+                message =
+                  "HTTP request completed "
+                    <> decodeUtf8With lenientDecode (requestMethod request)
+                    <> " "
+                    <> decodeUtf8With lenientDecode (rawPathInfo request)
+                    <> " "
+                    <> T.pack (show code)
             logger now level message emptyObject
             respond response
     )
   where
+    noStore headers = ("Cache-Control", "no-store") : filter ((/= "Cache-Control") . fst) headers
+    privateRoute (segment : _) = segment `elem` ["users", "groups"]
+    privateRoute _ = False
+
     -- QueryParams discards valueless entries; count raw occurrences before routing.
     validCallbackQuery request =
       let values key = [value | (name, value) <- queryString request, name == key]

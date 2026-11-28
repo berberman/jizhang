@@ -132,6 +132,18 @@ class LoginSession {
   }
 }
 
+class BrowserSession {
+  const BrowserSession({required this.csrfToken, required this.loginUser});
+  final String csrfToken;
+  final User loginUser;
+  factory BrowserSession.fromJson(Object? value) {
+    final json = _fields(value, {'csrfToken', 'loginUser'});
+    final csrfToken = _string(json['csrfToken']);
+    if (csrfToken.isEmpty) throw const FormatException('Empty CSRF token');
+    return BrowserSession(csrfToken: csrfToken, loginUser: User.fromJson(json['loginUser']));
+  }
+}
+
 class AuthOptions {
   const AuthOptions({required this.localRegistrationEnabled, required this.ssoRegistrationEnabled, required this.ssoEnabled, required this.providerName});
   final bool localRegistrationEnabled;

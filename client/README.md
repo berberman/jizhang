@@ -43,6 +43,9 @@ restrictions; a path prefix is retained. Rebuild to change a compiled value.
 Non-web launches do not fetch the runtime file and retain their existing
 compile-time configuration behavior.
 
+Browser sessions survive reloads when Flutter and the API share one HTTPS origin.
+Split-origin and HTTP development builds retain in-memory bearer sign-in.
+
 For container runtime configuration, CORS, TLS and proxy routing, see the
 [deployment guide](../docs/deployment.md).
 
@@ -71,7 +74,7 @@ a separate, runtime-configured build workflow documented in the same guide.
 - [Ledger contracts](../docs/ledger.md): money, notes, record queries, CSV imports,
   balances and statistics shared by both interfaces
 - [Authentication and sessions](../docs/authentication.md): sign-in, invitations,
-  credential changes, in-memory credentials and reload behavior
+  credential changes, and browser session restoration
 
 Record details retain their originating Records, Statistics, Balances or receipt
 view within the same signed-in session. Back restores its filters, drafts and
